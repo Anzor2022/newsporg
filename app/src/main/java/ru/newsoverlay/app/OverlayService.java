@@ -1,6 +1,5 @@
 package ru.newsoverlay.app;
 import android.app.*;
-import android.animation.ValueAnimator;
 import android.content.res.Configuration;
 import android.content.*;
 import android.content.pm.ServiceInfo;
@@ -19,6 +18,15 @@ import java.text.SimpleDateFormat;
 
 public class OverlayService extends Service implements SharedPreferences.OnSharedPreferenceChangeListener {
     static volatile boolean running=false;
+    static final int SCREEN_EXTERNAL=0, SCREEN_HOME=1, SCREEN_SETTINGS=2;
+    private static volatile int appScreen=SCREEN_EXTERNAL;
+    private static volatile OverlayService active;
+    static void setAppScreen(int screen){
+        if(appScreen==screen)return;
+        appScreen=screen;
+        OverlayService svc=active;
+        if(svc!=null)svc.main.post(()->{if(!svc.dead&&running)svc.rebuild();});
+    }
     static final String STOP="ru.newsoverlay.app.STOP";
     final Handler main=new Handler(Looper.getMainLooper());
     final ExecutorService refreshWorker=Executors.newSingleThreadExecutor();
@@ -34,12 +42,13 @@ public class OverlayService extends Service implements SharedPreferences.OnShare
     int visibleRows;
     List<Feeds.Item> items=new ArrayList<>();
     final Set<String> seen=new LinkedHashSet<>();
+    final List<Feeds.Item> heldBlock=new ArrayList<>();
     int cursor=0;boolean fetching=false,dead=false;
     final Runnable tick=this::advance, refresh=this::refreshNews, rebuildTask=this::rebuild;
     private int dp(float v){return Math.round(v*getResources().getDisplayMetrics().density);}
     @Override public IBinder onBind(Intent i){return null;}
     @Override public void onCreate(){
-        super.onCreate();wm=(WindowManager)getSystemService(WINDOW_SERVICE);
+        super.onCreate();active=this;wm=(WindowManager)getSystemService(WINDOW_SERVICE);
         Prefs.get(this).registerOnSharedPreferenceChangeListener(this);
     }
     private Notification notification(String status){
@@ -81,16 +90,24 @@ public class OverlayService extends Service implements SharedPreferences.OnShare
         int opacity=Math.max(0,Math.min(100,Prefs.num(this,"bgOpacity",55)));
         return (Math.round(opacity*255f/100f)<<24)|(Prefs.num(this,"bgColor",Color.BLACK)&0x00ffffff);
     }
+    // Reserve room for the gear only while the application's main screen is visible.
+    private int gearSpace(){return appScreen==SCREEN_HOME?dp(64):0;}
+    private int effectiveOffset(int position){
+        int offset=position==1?0:dp(Prefs.num(this,"offset",30));
+        if(rotation==0 && position==0)offset=Math.max(offset,gearSpace());
+        return offset;
+    }
     private void calculateGeometry(){
         Point screen=new Point();
         wm.getDefaultDisplay().getSize(screen);
         boolean physicalLandscape=screen.x>screen.y;
         int orientation=Prefs.num(this,"orientation",0);
         rotation=(orientation==1 && physicalLandscape)?-90:(orientation==2 && !physicalLandscape)?90:0;
-        logicalWidth=rotation==0?screen.x:screen.y;
+        logicalWidth=rotation==0?screen.x:Math.max(dp(80),screen.y-gearSpace());
         int logicalScreenHeight=rotation==0?screen.y:screen.x;
-        int offset=Prefs.num(this,"position",0)==1?0:dp(Prefs.num(this,"offset",30));
-        availableHeight=Math.max(dp(48),logicalScreenHeight-offset-dp(16));
+        int pos=Prefs.num(this,"position",0), offset=effectiveOffset(pos);
+        int reserve=rotation==0&&pos!=0?gearSpace():0;
+        availableHeight=Math.max(dp(48),logicalScreenHeight-offset-reserve-dp(16));
         int titleHeight=label("",fontSize()).getLineHeight()*3;
         int metaHeight=(Prefs.bool(this,"showSource",true)||Prefs.bool(this,"showTime",true))
             ?label("",Math.max(11,fontSize()-5)).getLineHeight():0;
@@ -105,15 +122,16 @@ public class OverlayService extends Service implements SharedPreferences.OnShare
         WindowManager.LayoutParams p=new WindowManager.LayoutParams(width,height,WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE|WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE|WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,PixelFormat.TRANSLUCENT);
         int pos=Prefs.num(this,"position",0);
-        int offset=pos==1?0:dp(Prefs.num(this,"offset",30));
+        int offset=effectiveOffset(pos);
         if(rotation==0){
             p.gravity=Gravity.CENTER_HORIZONTAL|(pos==2?Gravity.BOTTOM:pos==1?Gravity.CENTER_VERTICAL:Gravity.TOP);
-            p.y=offset;
+            p.y=pos==1?gearSpace()/2:offset;
         }else{
             int side=pos==1?Gravity.CENTER_HORIZONTAL:
                 ((pos==0)==(rotation==90)?Gravity.RIGHT:Gravity.LEFT);
             p.gravity=Gravity.CENTER_VERTICAL|side;
             p.x=offset;
+            p.y=gearSpace()/2;
         }
         if(Build.VERSION.SDK_INT>=31){
             InputManager im=(InputManager)getSystemService(INPUT_SERVICE);
@@ -131,15 +149,22 @@ public class OverlayService extends Service implements SharedPreferences.OnShare
         main.removeCallbacks(tick);
         if(!Settings.canDrawOverlays(this)){stopSelf();return;}
         List<Feeds.Item> preserve=new ArrayList<>();
+        Set<String> selected=Prefs.selected(this);
         if(stack!=null){
-            Set<String> selected=Prefs.selected(this);
-            for(int i=0;i<stack.getChildCount();i++){
+            for(int i=0;i<Math.min(stack.getChildCount(),visibleRows);i++){
                 Object tag=stack.getChildAt(i).getTag();
                 if(tag instanceof Feeds.Item && selected.contains(((Feeds.Item)tag).source.id))
                     preserve.add((Feeds.Item)tag);
             }
+        }else{
+            for(Feeds.Item item:heldBlock)if(selected.contains(item.source.id))preserve.add(item);
         }
-        removeWindow();calculateGeometry();
+        removeWindow();
+        heldBlock.clear();
+        // Keep the configuration screen completely free of the overlay.
+        if(appScreen==SCREEN_SETTINGS){heldBlock.addAll(preserve);return;}
+        if(items.isEmpty())return;
+        calculateGeometry();
         window=new FrameLayout(this);
         window.setClipChildren(true);
         viewport=new FrameLayout(this);
@@ -153,28 +178,17 @@ public class OverlayService extends Service implements SharedPreferences.OnShare
         stack.setBackgroundColor(Color.TRANSPARENT);stack.setClipChildren(true);
         viewport.addView(stack,new FrameLayout.LayoutParams(logicalWidth,logicalHeight,Gravity.TOP));
         try{wm.addView(window,windowParams(logicalHeight));}catch(Exception e){stopSelf();return;}
-        if(items.isEmpty()){message(Prefs.selected(this).isEmpty()?"Выберите источники в настройках":fetching?"Загрузка новостей…":"Ожидание новостей…");}
-        else {
-            List<View> newRows=new ArrayList<>();
-            for(int i=0;i<visibleRows;i++){
-                View view=row(i<preserve.size()?preserve.get(i):next());
-                stack.addView(view,new LinearLayout.LayoutParams(-1,rowHeight));
-                if(i>=preserve.size())newRows.add(view);
-            }
-            blinkNew(newRows,stack);
-            scheduleTick();
+        for(int i=0;i<visibleRows;i++){
+            View view=row(i<preserve.size()?preserve.get(i):next());
+            stack.addView(view,new LinearLayout.LayoutParams(-1,rowHeight));
         }
+        scheduleTick();
     }
     private void message(String s){
-        if(stack==null)return;
-        stack.animate().cancel();stack.setTranslationY(0);stack.removeAllViews();
-        TextView t=label(s,fontSize());t.setGravity(Gravity.CENTER_VERTICAL);
-        stack.addView(t,new LinearLayout.LayoutParams(-1,rowHeight));
-        if(viewport!=null && window!=null){
-            viewport.getLayoutParams().height=rowHeight;viewport.requestLayout();
-            stack.getLayoutParams().height=rowHeight;stack.requestLayout();
-            try{wm.updateViewLayout(window,windowParams(rowHeight));}catch(Exception ignored){}
-        }
+        // App status is kept in the service notification, not over the news canvas.
+        main.removeCallbacks(tick);
+        removeWindow();
+        if(running&&!dead)updateNotification(s);
     }
     private TextView label(String s,int size){
         TextView t=new TextView(this);t.setText(s);t.setTextSize(size);int color=textColor();t.setTextColor(color);
@@ -232,24 +246,7 @@ public class OverlayService extends Service implements SharedPreferences.OnShare
     }
     private void scheduleTick(){
         main.removeCallbacks(tick);
-        main.postDelayed(tick,Math.max(4,Prefs.num(this,"seconds",10))*1000L);
-    }
-    private void blinkNew(List<View> views,LinearLayout owner){
-        if(views.isEmpty())return;
-        main.postDelayed(()->{
-            if(dead||owner!=stack)return;
-            ValueAnimator blink=ValueAnimator.ofFloat(1f,0.22f);
-            blink.setDuration(350);
-            blink.setRepeatCount(3);
-            blink.setRepeatMode(ValueAnimator.REVERSE);
-            blink.setInterpolator(new AccelerateDecelerateInterpolator());
-            blink.addUpdateListener(a->{
-                if(dead||owner!=stack){a.cancel();return;}
-                float alpha=(float)a.getAnimatedValue();
-                for(View view:views)if(view.getParent()==owner)view.setAlpha(alpha);
-            });
-            blink.start();
-        },2000);
+        main.postDelayed(tick,Math.max(2,Prefs.num(this,"seconds",10))*1000L);
     }
     private List<Feeds.Item> nextBatch(int count,LinearLayout owner){
         Set<String> current=new HashSet<>();
@@ -279,7 +276,7 @@ public class OverlayService extends Service implements SharedPreferences.OnShare
         return batch;
     }
     private void advance(){
-        if(dead||stack==null||items.isEmpty())return;
+        if(dead||appScreen==SCREEN_SETTINGS||stack==null||items.isEmpty())return;
         if(stack.getChildCount()==0){rebuild();return;}
         LinearLayout target=stack;
         int count=target.getChildCount(), height=rowHeight, blockHeight=count*height;
@@ -296,14 +293,13 @@ public class OverlayService extends Service implements SharedPreferences.OnShare
         target.requestLayout();
         target.postOnAnimation(()->{
             if(dead||target!=stack||items.isEmpty()||incoming.get(0).getParent()!=target)return;
-            target.animate().translationY(-blockHeight).setDuration(550)
+            target.animate().translationY(-blockHeight).setDuration(850)
                 .setInterpolator(new AccelerateDecelerateInterpolator()).withEndAction(()->{
                     if(dead||target!=stack||items.isEmpty()||incoming.get(0).getParent()!=target)return;
                     target.removeViews(0,count);
                     target.setTranslationY(0);
                     target.getLayoutParams().height=blockHeight;
                     target.requestLayout();
-                    blinkNew(incoming,target);
                     scheduleTick();
                 }).start();
         });
@@ -339,7 +335,7 @@ public class OverlayService extends Service implements SharedPreferences.OnShare
         });
     }
     @Override public void onDestroy(){
-        dead=true;running=false;Prefs.get(this).unregisterOnSharedPreferenceChangeListener(this);main.removeCallbacksAndMessages(null);
+        dead=true;running=false;if(active==this)active=null;Prefs.get(this).unregisterOnSharedPreferenceChangeListener(this);main.removeCallbacksAndMessages(null);
         removeWindow();
         refreshWorker.shutdownNow();feeds.shutdownNow();pictures.shutdownNow();stopForeground(STOP_FOREGROUND_REMOVE);super.onDestroy();
     }

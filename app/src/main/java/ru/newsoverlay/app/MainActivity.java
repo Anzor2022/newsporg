@@ -34,7 +34,11 @@ public class MainActivity extends Activity {
         if(settingsOpen){settingsOpen=false;draw();autoStart();}else super.onBackPressed();
     }
     @Override protected void onResume(){
-        super.onResume();updateStatus();autoStart();
+        super.onResume();OverlayService.setAppScreen(settingsOpen?OverlayService.SCREEN_SETTINGS:OverlayService.SCREEN_HOME);updateStatus();autoStart();
+    }
+    @Override protected void onPause(){
+        OverlayService.setAppScreen(OverlayService.SCREEN_EXTERNAL);
+        super.onPause();
     }
     @Override protected void onDestroy(){
         main.removeCallbacksAndMessages(null);super.onDestroy();
@@ -43,9 +47,9 @@ public class MainActivity extends Activity {
     private LinearLayout vertical(){LinearLayout l=new LinearLayout(this);l.setOrientation(LinearLayout.VERTICAL);return l;}
     private void heading(LinearLayout l,String s){TextView t=text(s,17,BLUE);t.setTypeface(null,Typeface.BOLD);t.setPadding(0,dp(16),0,dp(7));l.addView(t);}
     private void draw(){
-        permissionRetry=null;root=vertical();root.setBackgroundColor(BG);root.setPadding(dp(18),dp(10),dp(18),dp(10));setContentView(root);
+        permissionRetry=null;root=vertical();root.setBackgroundColor(settingsOpen?BG:Color.TRANSPARENT);root.setPadding(dp(18),dp(10),dp(18),dp(10));setContentView(root);
         LinearLayout header=new LinearLayout(this);header.setGravity(Gravity.CENTER_VERTICAL);
-        TextView title=text(settingsOpen?"Настройки":getString(R.string.app_name),25,FG);
+        TextView title=text("Настройки",25,FG);
         title.setTypeface(null,Typeface.BOLD);
         if(settingsOpen){
             ImageButton back=new ImageButton(this);
@@ -54,7 +58,8 @@ public class MainActivity extends Activity {
             LinearLayout.LayoutParams bp=new LinearLayout.LayoutParams(dp(46),dp(46));bp.setMargins(0,0,dp(12),0);
             header.addView(back,bp);back.setOnClickListener(v->{settingsOpen=false;draw();autoStart();});
         }
-        header.addView(title,new LinearLayout.LayoutParams(0,-2,1));
+        if(settingsOpen)header.addView(title,new LinearLayout.LayoutParams(0,-2,1));
+        else header.addView(new View(this),new LinearLayout.LayoutParams(0,dp(46),1));
         if(!settingsOpen){
             ImageButton settings=new ImageButton(this);
             settings.setImageResource(R.drawable.ic_settings);settings.setContentDescription("Настройки");
@@ -63,10 +68,11 @@ public class MainActivity extends Activity {
             settings.setOnClickListener(v->{settingsOpen=true;draw();});
         }
         root.addView(header);
+        OverlayService.setAppScreen(settingsOpen?OverlayService.SCREEN_SETTINGS:OverlayService.SCREEN_HOME);
         status=text("",13,MUTED);status.setPadding(0,dp(5),0,dp(12));
         if(settingsOpen){
             TextView hint=text("Изменения сохраняются автоматически",13,MUTED);
-            hint.setPadding(0,dp(6),0,dp(12));root.addView(hint);
+            hint.setPadding(0,dp(6),0,dp(12));root.addView(hint);root.addView(status);
             LinearLayout tabs=new LinearLayout(this);
             for(String name:new String[]{"Источники","Отображение"}){
                 Button b=new Button(this);b.setText(name);b.setAllCaps(false);b.setTextColor(FG);b.setBackground(bg(name.equals(tab)?0xff31536b:PANEL,10));
@@ -76,30 +82,15 @@ public class MainActivity extends Activity {
             root.addView(tabs);
             ScrollView scroll=new ScrollView(this);body=vertical();body.setPadding(0,dp(6),0,dp(10));scroll.addView(body);root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
             if(tab.equals("Источники"))sources();else display();
-            return;
+            updateStatus();return;
         }
-        TextView subtitle=text("Новости поверх других приложений",14,MUTED);subtitle.setPadding(0,dp(6),0,dp(22));root.addView(subtitle);
-        ScrollView scroll=new ScrollView(this);body=vertical();scroll.addView(body);
-        root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
-        LinearLayout summary=vertical();summary.setBackground(bg(PANEL,16));
-        summary.setPadding(dp(16),dp(16),dp(16),dp(16));body.addView(summary,new LinearLayout.LayoutParams(-1,-2));
-        TextView h=text("Показ новостей",20,FG);h.setTypeface(null,Typeface.BOLD);summary.addView(h);
-        summary.addView(status);
-        summary.addView(summaryValue("Источники",Prefs.selected(this).size()+" из "+Catalog.SOURCES.size()));
-        summary.addView(summaryValue("Новостей на экране","до "+Prefs.num(this,"visible",3)));
-        summary.addView(summaryValue("Смена блока","каждые "+Math.max(4,Prefs.num(this,"seconds",10))+" сек."));
+        // Main screen only contains the settings gear; news arrive in the service overlay.
+        root.addView(new View(this),new LinearLayout.LayoutParams(-1,0,1));
         permissionRetry=new Button(this);permissionRetry.setText("Разрешить показ поверх приложений");
         permissionRetry.setAllCaps(false);permissionRetry.setTextColor(0xff102130);permissionRetry.setBackground(bg(BLUE,12));
         root.addView(permissionRetry,new LinearLayout.LayoutParams(-1,dp(52)));
         permissionRetry.setOnClickListener(v->requestOverlayPermission());
         updateStatus();
-    }
-    private LinearLayout summaryValue(String label,String value){
-        LinearLayout line=new LinearLayout(this);line.setGravity(Gravity.CENTER_VERTICAL);
-        line.setPadding(0,dp(10),0,dp(10));
-        line.addView(text(label,14,MUTED),new LinearLayout.LayoutParams(0,-2,1));
-        TextView v=text(value,15,FG);v.setTypeface(null,Typeface.BOLD);line.addView(v);
-        return line;
     }
     private void updateStatus(){
         boolean allowed=Settings.canDrawOverlays(this);
@@ -180,8 +171,8 @@ public class MainActivity extends Activity {
     }
     private void display(){
         heading(body,"Прокрутка");
-        slider("Интервал смены блока","seconds",4,120,10," сек.");
-        TextView motion=text("Все старые строки уходят вверх, и снизу появляется новый блок. Через 2 секунды все новые строки дважды плавно мигают вместе.",13,MUTED);
+        slider("Интервал смены блока","seconds",2,120,10," сек.");
+        TextView motion=text("Все старые строки плавно уходят вверх, а новый блок появляется снизу без мигания.",13,MUTED);
         body.addView(motion);
         slider("Количество строк новостей","visible",1,5,3,"");
         slider("Обновление лент","refresh",5,60,10," мин.");
