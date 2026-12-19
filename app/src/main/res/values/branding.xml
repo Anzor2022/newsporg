@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">ИнфоПоток</string>
+    <color name="infopotok_icon_background">#121C28</color>
+</resources>

@@ -1,10 +1,8 @@
 package ru.newsoverlay.app;
 
-import android.Manifest;
 import android.app.*;
 import android.os.*;
 import android.content.*;
-import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -18,40 +16,108 @@ public class MainActivity extends Activity {
     private final int BG=0xff101821, PANEL=0xff1a2734, FG=0xffecf4fc, MUTED=0xff9cb2c5, BLUE=0xff80c9ff;
     private LinearLayout root, body;
     private TextView status, count;
+    private Button permissionRetry;
+    private final Handler main=new Handler(Looper.getMainLooper());
     private String tab="Источники";
-    private boolean pendingStart=false;
+    private boolean settingsOpen=false, permissionPrompted=false, launchPending=false, launchError=false;
     private int dp(float v){return Math.round(v*getResources().getDisplayMetrics().density);}
     private GradientDrawable bg(int color,int radius){GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadius(dp(radius));return d;}
-    @Override public void onCreate(Bundle b){super.onCreate(b);draw();}
-    @Override protected void onResume(){super.onResume();if(status!=null)updateStatus();}
+    @Override public void onCreate(Bundle b){
+        super.onCreate(b);
+        if(b!=null){settingsOpen=b.getBoolean("settingsOpen");tab=b.getString("settingsTab","Источники");permissionPrompted=b.getBoolean("permissionPrompted");}
+        draw();
+    }
+    @Override protected void onSaveInstanceState(Bundle out){
+        super.onSaveInstanceState(out);out.putBoolean("settingsOpen",settingsOpen);out.putString("settingsTab",tab);out.putBoolean("permissionPrompted",permissionPrompted);
+    }
+    @Override public void onBackPressed(){
+        if(settingsOpen){settingsOpen=false;draw();autoStart();}else super.onBackPressed();
+    }
+    @Override protected void onResume(){
+        super.onResume();updateStatus();autoStart();
+    }
+    @Override protected void onDestroy(){
+        main.removeCallbacksAndMessages(null);super.onDestroy();
+    }
     private TextView text(String s,int size,int color){TextView t=new TextView(this);t.setText(s);t.setTextSize(size);t.setTextColor(color);return t;}
     private LinearLayout vertical(){LinearLayout l=new LinearLayout(this);l.setOrientation(LinearLayout.VERTICAL);return l;}
     private void heading(LinearLayout l,String s){TextView t=text(s,17,BLUE);t.setTypeface(null,Typeface.BOLD);t.setPadding(0,dp(16),0,dp(7));l.addView(t);}
     private void draw(){
-        root=vertical();root.setBackgroundColor(BG);root.setPadding(dp(18),dp(10),dp(18),dp(10));setContentView(root);
-        TextView title=text("Новости поверх экрана",25,FG);title.setTypeface(null,Typeface.BOLD);root.addView(title);
-        status=text("",13,MUTED);status.setPadding(0,dp(5),0,dp(12));root.addView(status);
-        LinearLayout tabs=new LinearLayout(this);
-        for(String name:new String[]{"Источники","Отображение"}){
-            Button b=new Button(this);b.setText(name);b.setAllCaps(false);b.setTextColor(FG);b.setBackground(bg(name.equals(tab)?0xff31536b:PANEL,10));
-            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,dp(48),1);lp.setMargins(dp(2),0,dp(2),0);tabs.addView(b,lp);
-            b.setOnClickListener(v->{tab=name;draw();});
+        permissionRetry=null;root=vertical();root.setBackgroundColor(BG);root.setPadding(dp(18),dp(10),dp(18),dp(10));setContentView(root);
+        LinearLayout header=new LinearLayout(this);header.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title=text(settingsOpen?"Настройки":getString(R.string.app_name),25,FG);
+        title.setTypeface(null,Typeface.BOLD);
+        if(settingsOpen){
+            ImageButton back=new ImageButton(this);
+            back.setImageResource(R.drawable.ic_back);back.setContentDescription("Назад");
+            back.setBackground(bg(PANEL,12));back.setPadding(dp(12),dp(12),dp(12),dp(12));
+            LinearLayout.LayoutParams bp=new LinearLayout.LayoutParams(dp(46),dp(46));bp.setMargins(0,0,dp(12),0);
+            header.addView(back,bp);back.setOnClickListener(v->{settingsOpen=false;draw();autoStart();});
         }
-        root.addView(tabs);
-        ScrollView scroll=new ScrollView(this);body=vertical();body.setPadding(0,dp(6),0,dp(10));scroll.addView(body);root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
-        if(tab.equals("Источники"))sources();else display();
-        Button start=new Button(this);start.setText("Запустить / применить");start.setAllCaps(false);start.setTextColor(0xff102130);start.setBackground(bg(BLUE,12));root.addView(start,new LinearLayout.LayoutParams(-1,dp(52)));start.setOnClickListener(v->start());
-        Button stop=new Button(this);stop.setText("Остановить показ");stop.setAllCaps(false);stop.setOnClickListener(v->{stopService(new Intent(this,OverlayService.class));status.postDelayed(this::updateStatus,250);});root.addView(stop);
+        header.addView(title,new LinearLayout.LayoutParams(0,-2,1));
+        if(!settingsOpen){
+            ImageButton settings=new ImageButton(this);
+            settings.setImageResource(R.drawable.ic_settings);settings.setContentDescription("Настройки");
+            settings.setPadding(dp(11),dp(11),dp(11),dp(11));settings.setBackground(bg(PANEL,12));
+            header.addView(settings,new LinearLayout.LayoutParams(dp(46),dp(46)));
+            settings.setOnClickListener(v->{settingsOpen=true;draw();});
+        }
+        root.addView(header);
+        status=text("",13,MUTED);status.setPadding(0,dp(5),0,dp(12));
+        if(settingsOpen){
+            TextView hint=text("Изменения сохраняются автоматически",13,MUTED);
+            hint.setPadding(0,dp(6),0,dp(12));root.addView(hint);
+            LinearLayout tabs=new LinearLayout(this);
+            for(String name:new String[]{"Источники","Отображение"}){
+                Button b=new Button(this);b.setText(name);b.setAllCaps(false);b.setTextColor(FG);b.setBackground(bg(name.equals(tab)?0xff31536b:PANEL,10));
+                LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,dp(48),1);lp.setMargins(dp(2),0,dp(2),0);tabs.addView(b,lp);
+                b.setOnClickListener(v->{tab=name;draw();});
+            }
+            root.addView(tabs);
+            ScrollView scroll=new ScrollView(this);body=vertical();body.setPadding(0,dp(6),0,dp(10));scroll.addView(body);root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+            if(tab.equals("Источники"))sources();else display();
+            return;
+        }
+        TextView subtitle=text("Новости поверх других приложений",14,MUTED);subtitle.setPadding(0,dp(6),0,dp(22));root.addView(subtitle);
+        ScrollView scroll=new ScrollView(this);body=vertical();scroll.addView(body);
+        root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+        LinearLayout summary=vertical();summary.setBackground(bg(PANEL,16));
+        summary.setPadding(dp(16),dp(16),dp(16),dp(16));body.addView(summary,new LinearLayout.LayoutParams(-1,-2));
+        TextView h=text("Показ новостей",20,FG);h.setTypeface(null,Typeface.BOLD);summary.addView(h);
+        summary.addView(status);
+        summary.addView(summaryValue("Источники",Prefs.selected(this).size()+" из "+Catalog.SOURCES.size()));
+        summary.addView(summaryValue("Новостей на экране","до "+Prefs.num(this,"visible",3)));
+        summary.addView(summaryValue("Смена блока","каждые "+Math.max(4,Prefs.num(this,"seconds",10))+" сек."));
+        permissionRetry=new Button(this);permissionRetry.setText("Разрешить показ поверх приложений");
+        permissionRetry.setAllCaps(false);permissionRetry.setTextColor(0xff102130);permissionRetry.setBackground(bg(BLUE,12));
+        root.addView(permissionRetry,new LinearLayout.LayoutParams(-1,dp(52)));
+        permissionRetry.setOnClickListener(v->requestOverlayPermission());
         updateStatus();
     }
-    private void updateStatus(){status.setText(OverlayService.running?"Показ включён • настройки применяются автоматически":Settings.canDrawOverlays(this)?"Показ выключен • разрешение получено":"Показ выключен • требуется разрешение поверх приложений");}
+    private LinearLayout summaryValue(String label,String value){
+        LinearLayout line=new LinearLayout(this);line.setGravity(Gravity.CENTER_VERTICAL);
+        line.setPadding(0,dp(10),0,dp(10));
+        line.addView(text(label,14,MUTED),new LinearLayout.LayoutParams(0,-2,1));
+        TextView v=text(value,15,FG);v.setTypeface(null,Typeface.BOLD);line.addView(v);
+        return line;
+    }
+    private void updateStatus(){
+        boolean allowed=Settings.canDrawOverlays(this);
+        if(permissionRetry!=null)permissionRetry.setVisibility(allowed?View.GONE:View.VISIBLE);
+        if(status==null)return;
+        if(!allowed)status.setText("Для автозапуска разрешите показ поверх приложений");
+        else if(Prefs.selected(this).isEmpty())status.setText("Выберите хотя бы один источник в настройках");
+        else if(OverlayService.running)status.setText("Показ включён автоматически");
+        else if(launchError)status.setText("Не удалось запустить показ. Откройте приложение повторно.");
+        else status.setText("Автоматический запуск…");
+    }
     private void sources(){
         Set<String> selected=Prefs.selected(this);count=text("Выбрано: "+selected.size()+" из "+Catalog.SOURCES.size(),14,MUTED);body.addView(count);
         String previous="";
         for(Catalog.Source s:Catalog.SOURCES){
             if(!previous.equals(s.category)){heading(body,s.category);previous=s.category;}
             CheckBox box=new CheckBox(this);box.setText(s.name);box.setTextColor(FG);box.setTextSize(16);box.setChecked(selected.contains(s.id));box.setPadding(dp(8),0,0,0);body.addView(box,new LinearLayout.LayoutParams(-1,dp(44)));
-            box.setOnCheckedChangeListener((b,on)->{Set<String> ids=Prefs.selected(this);if(on)ids.add(s.id);else ids.remove(s.id);Prefs.get(this).edit().putStringSet("sources",ids).apply();count.setText("Выбрано: "+ids.size()+" из "+Catalog.SOURCES.size());});
+            box.setOnCheckedChangeListener((b,on)->{Set<String> ids=Prefs.selected(this);if(on)ids.add(s.id);else ids.remove(s.id);Prefs.get(this).edit().putStringSet("sources",ids).apply();count.setText("Выбрано: "+ids.size()+" из "+Catalog.SOURCES.size());if(on)autoStart();});
         }
     }
     private void slider(String label,String key,int min,int max,int def,String unit){
@@ -114,8 +180,8 @@ public class MainActivity extends Activity {
     }
     private void display(){
         heading(body,"Прокрутка");
-        slider("Интервал между новостями","seconds",4,120,10," сек.");
-        TextView motion=text("Старая новость уходит вверх, новая появляется снизу. Через 2 секунды новая новость дважды плавно мигает.",13,MUTED);
+        slider("Интервал смены блока","seconds",4,120,10," сек.");
+        TextView motion=text("Все старые строки уходят вверх, и снизу появляется новый блок. Через 2 секунды все новые строки дважды плавно мигают вместе.",13,MUTED);
         body.addView(motion);
         slider("Количество строк новостей","visible",1,5,3,"");
         slider("Обновление лент","refresh",5,60,10," мин.");
@@ -137,17 +203,32 @@ public class MainActivity extends Activity {
         slider("Размер изображения","imageSize",24,112,64," dp");
         TextView note=text("При выключенном фоне или непрозрачности 0% фон полностью прозрачный. Ориентация меняет только ленту. Android может скрывать её на защищённых экранах.",14,MUTED);note.setPadding(0,dp(12),0,dp(12));body.addView(note);
     }
-    private void start(){
-        if(Prefs.selected(this).isEmpty()){Toast.makeText(this,"Выберите хотя бы один источник",Toast.LENGTH_SHORT).show();return;}
-        if(!Settings.canDrawOverlays(this)){
+    private void requestOverlayPermission(){
+        permissionPrompted=true;
+        try{
             startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,Uri.parse("package:"+getPackageName())));
-            Toast.makeText(this,"Разрешите показ поверх приложений, затем нажмите «Запустить» снова",Toast.LENGTH_LONG).show();return;
+        }catch(ActivityNotFoundException e){
+            Toast.makeText(this,"Разрешите показ поверх приложений в настройках Android",Toast.LENGTH_LONG).show();
         }
-        if(Build.VERSION.SDK_INT>=33&&checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED&&!pendingStart){
-            pendingStart=true;requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},12);return;
-        }
-        launch();
     }
-    @Override public void onRequestPermissionsResult(int code,String[] p,int[] r){super.onRequestPermissionsResult(code,p,r);if(code==12)launch();}
-    private void launch(){if(!Settings.canDrawOverlays(this))return;Intent i=new Intent(this,OverlayService.class);startForegroundService(i);status.postDelayed(this::updateStatus,400);}
+    private void autoStart(){
+        if(isFinishing()||isDestroyed()||Prefs.selected(this).isEmpty())return;
+        if(!Settings.canDrawOverlays(this)){
+            if(!permissionPrompted)requestOverlayPermission();
+            updateStatus();return;
+        }
+        // Android 13+ notification permission is not required for foreground-service startup.
+        // Do not block automatic startup with an optional notification-permission dialog.
+        if(OverlayService.running||launchPending){updateStatus();return;}
+        launchPending=true;launchError=false;
+        try{
+            startForegroundService(new Intent(this,OverlayService.class));
+            updateStatus();
+            main.postDelayed(()->{
+                launchPending=false;launchError=!OverlayService.running;updateStatus();
+            },1500);
+        }catch(RuntimeException e){
+            launchPending=false;launchError=true;updateStatus();
+        }
+    }
 }

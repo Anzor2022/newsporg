@@ -1,6 +1,5 @@
 package ru.newsoverlay.app;
 import android.app.*;
-import android.animation.ObjectAnimator;
 import android.animation.ValueAnimator;
 import android.content.res.Configuration;
 import android.content.*;
@@ -45,11 +44,11 @@ public class OverlayService extends Service implements SharedPreferences.OnShare
     }
     private Notification notification(String status){
         NotificationManager nm=getSystemService(NotificationManager.class);
-        NotificationChannel ch=new NotificationChannel("news_overlay","Новости поверх экрана",NotificationManager.IMPORTANCE_LOW);
+        NotificationChannel ch=new NotificationChannel("news_overlay",getString(R.string.app_name),NotificationManager.IMPORTANCE_LOW);
         ch.setDescription("Управление включённой новостной лентой");nm.createNotificationChannel(ch);
         PendingIntent open=PendingIntent.getActivity(this,1,new Intent(this,MainActivity.class),PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT);
         PendingIntent stop=PendingIntent.getService(this,2,new Intent(this,OverlayService.class).setAction(STOP),PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT);
-        return new Notification.Builder(this,"news_overlay").setSmallIcon(R.drawable.ic_news).setContentTitle("Новости поверх экрана").setContentText(status).setContentIntent(open).setOngoing(true).addAction(new Notification.Action.Builder(null,"Остановить",stop).build()).build();
+        return new Notification.Builder(this,"news_overlay").setSmallIcon(R.drawable.ic_news).setContentTitle(getString(R.string.app_name)).setContentText(status).setContentIntent(open).setOngoing(true).addAction(new Notification.Action.Builder(null,"Остановить",stop).build()).build();
     }
     private void updateNotification(String status){getSystemService(NotificationManager.class).notify(13,notification(status));}
     @Override public int onStartCommand(Intent intent,int flags,int id){
@@ -156,11 +155,13 @@ public class OverlayService extends Service implements SharedPreferences.OnShare
         try{wm.addView(window,windowParams(logicalHeight));}catch(Exception e){stopSelf();return;}
         if(items.isEmpty()){message(Prefs.selected(this).isEmpty()?"Выберите источники в настройках":fetching?"Загрузка новостей…":"Ожидание новостей…");}
         else {
+            List<View> newRows=new ArrayList<>();
             for(int i=0;i<visibleRows;i++){
                 View view=row(i<preserve.size()?preserve.get(i):next());
                 stack.addView(view,new LinearLayout.LayoutParams(-1,rowHeight));
-                if(i>=preserve.size())blinkNew(view,stack);
+                if(i>=preserve.size())newRows.add(view);
             }
+            blinkNew(newRows,stack);
             scheduleTick();
         }
     }
@@ -233,35 +234,74 @@ public class OverlayService extends Service implements SharedPreferences.OnShare
         main.removeCallbacks(tick);
         main.postDelayed(tick,Math.max(4,Prefs.num(this,"seconds",10))*1000L);
     }
-    private void blinkNew(View view,LinearLayout owner){
+    private void blinkNew(List<View> views,LinearLayout owner){
+        if(views.isEmpty())return;
         main.postDelayed(()->{
-            if(dead||owner!=stack||view.getParent()!=owner)return;
-            ObjectAnimator blink=ObjectAnimator.ofFloat(view,View.ALPHA,1f,0.22f);
+            if(dead||owner!=stack)return;
+            ValueAnimator blink=ValueAnimator.ofFloat(1f,0.22f);
             blink.setDuration(350);
             blink.setRepeatCount(3);
             blink.setRepeatMode(ValueAnimator.REVERSE);
             blink.setInterpolator(new AccelerateDecelerateInterpolator());
+            blink.addUpdateListener(a->{
+                if(dead||owner!=stack){a.cancel();return;}
+                float alpha=(float)a.getAnimatedValue();
+                for(View view:views)if(view.getParent()==owner)view.setAlpha(alpha);
+            });
             blink.start();
         },2000);
+    }
+    private List<Feeds.Item> nextBatch(int count,LinearLayout owner){
+        Set<String> current=new HashSet<>();
+        for(int i=0;i<owner.getChildCount();i++){
+            Object tag=owner.getChildAt(i).getTag();
+            if(tag instanceof Feeds.Item)current.add(((Feeds.Item)tag).key());
+        }
+        List<Feeds.Item> fresh=new ArrayList<>(), replay=new ArrayList<>();
+        Set<String> eligible=new HashSet<>();
+        if(items.isEmpty())return fresh;
+        int n=items.size(), start=Math.floorMod(cursor,n);
+        for(int i=0;i<n;i++){
+            Feeds.Item item=items.get((start+i)%n);
+            if(current.contains(item.key())||!eligible.add(item.key()))continue;
+            if(seen.contains(item.key()))replay.add(item);else fresh.add(item);
+        }
+        // Never mix an outgoing headline into the incoming block.
+        if(fresh.size()+replay.size()<count)return Collections.emptyList();
+        List<Feeds.Item> batch=new ArrayList<>(count);
+        fresh.addAll(replay);
+        for(int i=0;i<count;i++){
+            Feeds.Item item=fresh.get(i);
+            batch.add(item);seen.add(item.key());
+            cursor=(items.indexOf(item)+1)%n;
+        }
+        while(seen.size()>1000){Iterator<String> it=seen.iterator();it.next();it.remove();}
+        return batch;
     }
     private void advance(){
         if(dead||stack==null||items.isEmpty())return;
         if(stack.getChildCount()==0){rebuild();return;}
         LinearLayout target=stack;
-        int height=rowHeight;
+        int count=target.getChildCount(), height=rowHeight, blockHeight=count*height;
         if(target.getHeight()<=0){scheduleTick();return;}
-        View incoming=row(next());
-        target.addView(incoming,new LinearLayout.LayoutParams(-1,height));
-        target.getLayoutParams().height=(visibleRows+1)*height;
+        List<Feeds.Item> batch=nextBatch(count,target);
+        // Wait for enough distinct headlines rather than showing the old block again.
+        if(batch.size()!=count){scheduleTick();return;}
+        List<View> incoming=new ArrayList<>(count);
+        for(Feeds.Item item:batch){
+            View view=row(item);incoming.add(view);
+            target.addView(view,new LinearLayout.LayoutParams(-1,height));
+        }
+        target.getLayoutParams().height=2*blockHeight;
         target.requestLayout();
-        target.post(()->{
-            if(dead||target!=stack||items.isEmpty()||incoming.getParent()!=target)return;
-            target.animate().translationY(-height).setDuration(450)
+        target.postOnAnimation(()->{
+            if(dead||target!=stack||items.isEmpty()||incoming.get(0).getParent()!=target)return;
+            target.animate().translationY(-blockHeight).setDuration(550)
                 .setInterpolator(new AccelerateDecelerateInterpolator()).withEndAction(()->{
-                    if(dead||target!=stack||items.isEmpty()||incoming.getParent()!=target)return;
-                    target.removeViewAt(0);
+                    if(dead||target!=stack||items.isEmpty()||incoming.get(0).getParent()!=target)return;
+                    target.removeViews(0,count);
                     target.setTranslationY(0);
-                    target.getLayoutParams().height=visibleRows*height;
+                    target.getLayoutParams().height=blockHeight;
                     target.requestLayout();
                     blinkNew(incoming,target);
                     scheduleTick();
